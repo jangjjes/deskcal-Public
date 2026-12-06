@@ -128,8 +128,18 @@ def msgbox(text):
 
 log('start', sys.executable, sys.version.split()[0], 'windows build', sys.getwindowsversion().build)
 # 두 번 켜지지 않게
+RESTART_N = next((int(a.split('=')[1]) for a in sys.argv if a.startswith('--restart=')), 0)
 _mutex = kernel32.CreateMutexW(None, False, 'JJES_DeskCal_once')
-if kernel32.GetLastError() == 183:
+_dup = kernel32.GetLastError() == 183
+if _dup and RESTART_N:                       # 스스로 다시 켜는 중: 먼저 켜져 있던 것이 꺼질 때까지 잠깐 기다림
+    for _ in range(40):
+        kernel32.CloseHandle(_mutex)
+        time.sleep(0.25)
+        _mutex = kernel32.CreateMutexW(None, False, 'JJES_DeskCal_once')
+        _dup = kernel32.GetLastError() == 183
+        if not _dup:
+            break
+if _dup:
     log('already running')
     msgbox('바탕화면 달력이 이미 켜져 있어요.\n\n안 보이면 Ctrl+Alt+K 를 눌러 보세요.\n그래도 안 보이면 작업 관리자에서 DeskCalendar(또는 pythonw)를 끝내고 다시 켜 주세요.')
     sys.exit(0)
@@ -961,6 +971,34 @@ def click_watch():
             time.sleep(1)
 
 
+def day_watch():
+    """날짜가 바뀌면(자정·절전에서 깨어남) 웹 화면 타이머에 기대지 않고 직접 오늘로 다시 그리기
+    - 숨겨진 창은 웹 화면 타이머가 멈추거나 늦어질 수 있어서, 파이썬 쪽에서 30초마다 날짜를 봄"""
+    last = time.strftime('%Y-%m-%d')
+    while True:
+        time.sleep(30)
+        try:
+            now = time.strftime('%Y-%m-%d')
+            if now == last or not HWND or win is None:
+                continue
+            if STATE.get('edit') or STATE.get('alarm'):
+                continue                      # 편집·알림 중이면 끝난 뒤 다시 시도
+            log('day changed', last, '->', now)
+            for js in ("try{dayKey=new Date().toDateString()}catch(e){}",
+                       "try{if(!cal.editing())cal.render()}catch(e){}",
+                       "try{pull(false)}catch(e){}"):
+                try:
+                    win.evaluate_js(js)
+                except Exception as e:
+                    log('day js', repr(e))
+            time.sleep(1.2)
+            refresh()
+            last = now
+        except Exception as e:
+            log('day_watch', repr(e))
+            time.sleep(5)
+
+
 def hotkey_thread():
     user32.RegisterHotKey(None, 1, 0x1 | 0x2 | 0x4000, ord('K'))  # Ctrl+Alt+K: 비상용 깨우기
     msg = wintypes.MSG()
@@ -1197,14 +1235,42 @@ def main():
                                  hidden=True, on_top=True, background_color='#FFFFFF')
     threading.Thread(target=hotkey_thread, daemon=True).start()
     threading.Thread(target=click_watch, daemon=True).start()
+    threading.Thread(target=day_watch, daemon=True).start()
     webview.start(private_mode=False, storage_path=str(APPDIR / 'web'))
 
 
+def relaunch():
+    """갑자기 꺼졌을 때 스스로 다시 켜기 (연달아 3번까지만)"""
+    import subprocess
+    if getattr(sys, 'frozen', False):
+        cmd = [sys.executable]
+    else:
+        cmd = [sys.executable, str(Path(__file__).resolve())]
+    cmd.append('--restart=%d' % (RESTART_N + 1))
+    subprocess.Popen(cmd, close_fds=True, creationflags=0x00000008)  # DETACHED_PROCESS
+    log('relaunch', RESTART_N + 1)
+
+
 if __name__ == '__main__':
+    crashed = None
     try:
         main()
+        log('main ended')
     except Exception:
         import traceback
-        t = traceback.format_exc()
-        log('crash', t)
-        msgbox('달력을 켜지 못했어요. 이 창을 캡처해서 보여 주세요.\n\n' + t[-900:])
+        crashed = traceback.format_exc()
+        log('crash', crashed)
+    # 어떤 식으로 꺼지든 '어제 달력 그림'이 바탕화면에 남지 않게 원래 바탕화면으로 되돌림
+    try:
+        restore_wall()
+    except Exception as e:
+        log('restore at exit', repr(e))
+    if crashed:
+        if RESTART_N < 3:
+            try:
+                relaunch()
+            except Exception as e:
+                log('relaunch failed', repr(e))
+                msgbox('달력이 꺼졌어요. 다시 켜 주세요.\n\n' + crashed[-700:])
+        else:
+            msgbox('달력이 자꾸 꺼져요. 이 창을 캡처해서 보여 주세요.\n\n' + crashed[-900:])
